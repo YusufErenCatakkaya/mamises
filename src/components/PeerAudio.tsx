@@ -31,13 +31,35 @@ export function PeerAudio({
       el.srcObject = stream;
     }
 
-    if (stream) {
+    if (!stream) return;
+
+    const tryPlay = () => {
       el.play().catch((err) => {
         if (err && err.name === 'NotAllowedError') {
           onAutoplayBlocked();
         }
       });
-    }
+    };
+
+    tryPlay();
+    el.addEventListener('loadedmetadata', tryPlay);
+    el.addEventListener('canplay', tryPlay);
+
+    // Retry playback on the next user interaction if browser paused it
+    const onGesture = () => {
+      if (el.paused && el.srcObject) {
+        el.play().catch(() => {});
+      }
+    };
+    window.addEventListener('pointerdown', onGesture, { passive: true });
+    window.addEventListener('keydown', onGesture, { passive: true });
+
+    return () => {
+      el.removeEventListener('loadedmetadata', tryPlay);
+      el.removeEventListener('canplay', tryPlay);
+      window.removeEventListener('pointerdown', onGesture);
+      window.removeEventListener('keydown', onGesture);
+    };
   }, [stream, unlockTrigger, onAutoplayBlocked]);
 
   useEffect(() => {
@@ -55,5 +77,5 @@ export function PeerAudio({
     });
   }, [outputDeviceId, stream]);
 
-  return <audio ref={audioRef} autoPlay playsInline className="hidden" />;
+  return <audio ref={audioRef} autoPlay playsInline className="sr-only" />;
 }

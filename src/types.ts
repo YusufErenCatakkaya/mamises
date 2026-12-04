@@ -42,6 +42,8 @@ export interface PeerState {
   streamHasAudio: boolean;
   connectionState: RTCPeerConnectionState | 'connecting';
   iceState: RTCIceConnectionState;
+  signalingState: RTCSignalingState;
+  candidateType: 'p2p' | 'relay' | null;
   pingMs: number | null;
   voiceStream: MediaStream | null;
   screenStream: MediaStream | null;

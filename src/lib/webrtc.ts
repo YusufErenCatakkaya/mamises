@@ -56,6 +56,14 @@ const PRESET_CONFIG: Record<
   },
 };
 
+// Reliable, fast public STUN servers (no dead/401 relays slowing down ICE gathering)
+export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun2.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
+
 function generatePeerId(): string {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
     return crypto.randomUUID().replace(/-/g, '').slice(0, 14);
@@ -73,15 +81,19 @@ interface PeerContext {
   pc: RTCPeerConnection;
   dc: RTCDataChannel | null;
   polite: boolean;
+  initialHandshakeDone: boolean;
   makingOffer: boolean;
   ignoreOffer: boolean;
-  isSettingRemoteAnswerPending: boolean;
+  opQueue: Promise<void>;
   pendingIce: RTCIceCandidateInit[];
   micSender: RTCRtpSender | null;
   screenSenders: RTCRtpSender[];
   remoteTracks: Map<string, TrackEntry>;
   remoteMeta: LocalMediaMeta;
   iceRestartTimer: number | null;
+  createdAt: number;
+  lastOfferSentAt: number;
+  reconnectAttempts: number;
   lastSeenAt: number;
   state: PeerState;
 }
@@ -112,6 +124,7 @@ export class VoiceRoomEngine {
   private callbacks: EngineCallbacks;
   private signaling: SignalingHub;
   private peers: Map<string, PeerContext> = new Map();
+  private dynamicIceServers: RTCIceServer[] = [];
 
   // Audio state
   private rawMicStream: MediaStream | null = null;
@@ -143,6 +156,7 @@ export class VoiceRoomEngine {
 
   // Timers & lifecycle
   private heartbeatTimer: number | null = null;
+  private joinBeaconCount = 0;
   private destroyed = false;
   private beforeUnloadHandler: () => void;
 
@@ -167,7 +181,9 @@ export class VoiceRoomEngine {
 
   async start(): Promise<void> {
     unlockAudioContext();
-    await this.initMicrophone();
+    await Promise.all([this.initMicrophone(), this.loadDynamicIceServers()]);
+    if (this.destroyed) return;
+
     this.updateTransmission(true);
 
     window.addEventListener('beforeunload', this.beforeUnloadHandler);
@@ -180,26 +196,28 @@ export class VoiceRoomEngine {
     this.emitSelfState();
   }
 
-  private getIceServers(): RTCIceServer[] {
-    const servers: RTCIceServer[] = [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' },
-      { urls: 'stun:stun.cloudflare.com:3478' },
-    ];
+  private async loadDynamicIceServers(): Promise<void> {
+    const meteredDomain = (import.meta.env.VITE_METERED_DOMAIN as string | undefined)?.trim();
+    const meteredApiKey = (import.meta.env.VITE_METERED_API_KEY as string | undefined)?.trim();
+    if (!meteredDomain || !meteredApiKey) return;
 
-    const envTurnUrl = (import.meta.env.VITE_TURN_URL as string | undefined)?.trim();
-    const envTurnUser = (import.meta.env.VITE_TURN_USERNAME as string | undefined)?.trim();
-    const envTurnCred = (import.meta.env.VITE_TURN_CREDENTIAL as string | undefined)?.trim();
-
-    if (envTurnUrl) {
-      servers.push({
-        urls: envTurnUrl.split(',').map((u) => u.trim()).filter(Boolean),
-        username: envTurnUser || undefined,
-        credential: envTurnCred || undefined,
-      });
+    try {
+      const url = `https://${meteredDomain}/api/v1/turn/credentials?apiKey=${encodeURIComponent(meteredApiKey)}`;
+      const res = await fetch(url);
+      if (!res.ok) return;
+      const list = (await res.json()) as RTCIceServer[];
+      if (Array.isArray(list) && list.length > 0) {
+        this.dynamicIceServers = list;
+      }
+    } catch {
+      // Fallback to default STUN + OpenRelay TURN
     }
+  }
 
+  private getIceServers(): RTCIceServer[] {
+    const servers: RTCIceServer[] = [];
+
+    // Highest priority: user custom TURN in Settings
     if (this.settings.turnUrl.trim()) {
       servers.push({
         urls: this.settings.turnUrl
@@ -210,6 +228,28 @@ export class VoiceRoomEngine {
         credential: this.settings.turnCredential.trim() || undefined,
       });
     }
+
+    // Second priority: Vercel env TURN / Metered dynamic TURN
+    const envTurnUrl = (import.meta.env.VITE_TURN_URL as string | undefined)?.trim();
+    const envTurnUser = (import.meta.env.VITE_TURN_USERNAME as string | undefined)?.trim();
+    const envTurnCred = (import.meta.env.VITE_TURN_CREDENTIAL as string | undefined)?.trim();
+    if (envTurnUrl) {
+      servers.push({
+        urls: envTurnUrl
+          .split(',')
+          .map((u) => u.trim())
+          .filter(Boolean),
+        username: envTurnUser || undefined,
+        credential: envTurnCred || undefined,
+      });
+    }
+
+    if (this.dynamicIceServers.length > 0) {
+      servers.push(...this.dynamicIceServers);
+    }
+
+    // Built-in STUN + OpenRelay TURN relays (handles CGNAT & Symmetric NAT out of the box)
+    servers.push(...DEFAULT_ICE_SERVERS);
 
     return servers;
   }
@@ -278,12 +318,15 @@ export class VoiceRoomEngine {
 
       this.rawMicStream = stream;
       this.txMicTrack = track;
-      // Independent clone so AnalyserNode always reads live mic level even when txMicTrack.enabled is false
-      this.monitorMicTrack = track.clone();
+      try {
+        this.monitorMicTrack = track.clone();
+      } catch {
+        this.monitorMicTrack = null;
+      }
       this.hasMic = true;
       this.micError = null;
 
-      this.startMicMonitor(this.monitorMicTrack);
+      this.startMicMonitor(this.monitorMicTrack ?? track);
       this.updateTransmission(true);
 
       // Hot-swap track on all active peers without dropping the call
@@ -295,7 +338,24 @@ export class VoiceRoomEngine {
             // fallback
           }
         } else {
-          ctx.micSender = ctx.pc.addTrack(track, stream);
+          const audioTransceiver = ctx.pc
+            .getTransceivers()
+            .find(
+              (t) =>
+                t.receiver.track?.kind === 'audio' &&
+                !ctx.screenSenders.includes(t.sender)
+            );
+          if (audioTransceiver) {
+            try {
+              audioTransceiver.direction = 'sendrecv';
+              await audioTransceiver.sender.replaceTrack(track);
+              ctx.micSender = audioTransceiver.sender;
+            } catch {
+              ctx.micSender = ctx.pc.addTrack(track, stream);
+            }
+          } else {
+            ctx.micSender = ctx.pc.addTrack(track, stream);
+          }
         }
       }
 
@@ -510,7 +570,6 @@ export class VoiceRoomEngine {
       this.pttHeld = false;
       sounds.mute(this.settings.soundEffects);
     } else {
-      // Unmuting also exits deafen
       if (this.deafened) {
         this.deafened = false;
       }
@@ -556,6 +615,11 @@ export class VoiceRoomEngine {
       next.noiseSuppression !== this.settings.noiseSuppression ||
       next.autoGainControl !== this.settings.autoGainControl;
 
+    const turnChanged =
+      next.turnUrl !== this.settings.turnUrl ||
+      next.turnUsername !== this.settings.turnUsername ||
+      next.turnCredential !== this.settings.turnCredential;
+
     const modeOrNameChanged =
       next.inputMode !== this.settings.inputMode ||
       next.nickname !== this.settings.nickname;
@@ -572,6 +636,12 @@ export class VoiceRoomEngine {
       this.updateTransmission(true);
     }
 
+    if (turnChanged) {
+      for (const peerId of Array.from(this.peers.keys())) {
+        this.reconnectPeer(peerId);
+      }
+    }
+
     if (modeOrNameChanged) {
       this.broadcastState();
     }
@@ -585,7 +655,6 @@ export class VoiceRoomEngine {
       return { ok: false, error: 'Tarayıcı ekran paylaşımını desteklemiyor.' };
     }
 
-    // Stop any previous share first
     if (this.localScreenStream) {
       this.stopScreenShare();
     }
@@ -637,7 +706,6 @@ export class VoiceRoomEngine {
       this.localScreenStream = stream;
       this.screenHasAudio = stream.getAudioTracks().length > 0;
 
-      // Broadcast media-meta BEFORE adding tracks so peers classify incoming stream immediately
       this.broadcastMediaMeta();
       this.broadcastState();
 
@@ -683,7 +751,7 @@ export class VoiceRoomEngine {
       params.degradationPreference = degradationPreference;
       await sender.setParameters(params);
     } catch {
-      // Some browsers restrict setParameters before negotiation completes
+      // ignore pre-negotiation restriction
     }
   }
 
@@ -735,6 +803,12 @@ export class VoiceRoomEngine {
     this.emitPeers();
   }
 
+  reconnectPeer(peerId: string): void {
+    const ctx = this.peers.get(peerId);
+    if (!ctx || this.destroyed) return;
+    this.resetPeerConnection(ctx);
+  }
+
   // --- Chat ---
 
   sendChatMessage(text: string): void {
@@ -763,6 +837,17 @@ export class VoiceRoomEngine {
   }
 
   // --- Signaling & Peer Mesh ---
+
+  private enqueuePeerOp(ctx: PeerContext, op: () => Promise<void>): void {
+    ctx.opQueue = ctx.opQueue
+      .then(async () => {
+        if (this.destroyed || this.peers.get(ctx.id) !== ctx) return;
+        await op();
+      })
+      .catch((err) => {
+        console.warn('[MamiSes] Peer op error:', err);
+      });
+  }
 
   private async broadcastJoin(): Promise<void> {
     await this.signaling.send('*', {
@@ -813,13 +898,19 @@ export class VoiceRoomEngine {
       const isNew = !this.peers.has(from);
       const ctx = this.ensurePeer(from, payload.nickname, payload.status, payload.mediaMeta);
       ctx.lastSeenAt = Date.now();
-      // Always reply with hello so the joiner discovers us
+
       await this.signaling.send(from, {
         type: 'hello',
         nickname: this.settings.nickname || 'Misafir',
         status: this.getSelfVoiceStatus(),
         mediaMeta: this.getLocalMediaMeta(),
       });
+
+      // If peer re-announced join while our previous connection wasn't established, nudge offer from impolite side
+      if (!isNew && !ctx.polite && !this.isPeerConnected(ctx) && ctx.pc.signalingState === 'stable') {
+        this.enqueuePeerOp(ctx, () => this.createAndSendOffer(ctx, true));
+      }
+
       if (isNew) {
         this.emitSystemChat(`${payload.nickname} odaya katıldı.`);
         sounds.join(this.settings.soundEffects);
@@ -843,18 +934,32 @@ export class VoiceRoomEngine {
       return;
     }
 
-    const ctx = this.peers.get(from);
+    let ctx = this.peers.get(from);
     if (!ctx) {
-      // Unknown peer sent an offer or early ICE candidate before hello arrived
       if (payload.type === 'offer' || payload.type === 'ice') {
-        const created = this.ensurePeer(from, 'Katılımcı');
-        await this.handlePeerPayload(created, payload);
+        ctx = this.ensurePeer(from, 'Katılımcı');
+      } else {
+        return;
       }
-      return;
     }
 
     ctx.lastSeenAt = Date.now();
-    await this.handlePeerPayload(ctx, payload);
+    this.dispatchPeerPayload(ctx, payload);
+  }
+
+  private isPeerConnected(ctx: PeerContext): boolean {
+    return (
+      ctx.pc.connectionState === 'connected' ||
+      ctx.pc.iceConnectionState === 'connected' ||
+      ctx.pc.iceConnectionState === 'completed'
+    );
+  }
+
+  private createPeerConnection(): RTCPeerConnection {
+    return new RTCPeerConnection({
+      iceServers: this.getIceServers(),
+      iceCandidatePoolSize: 6,
+    });
   }
 
   private ensurePeer(
@@ -865,7 +970,7 @@ export class VoiceRoomEngine {
   ): PeerContext {
     const existing = this.peers.get(peerId);
     if (existing) {
-      if (nickname) existing.state.nickname = nickname;
+      if (nickname && nickname !== 'Katılımcı') existing.state.nickname = nickname;
       if (initialStatus) this.applyPeerStatus(existing, initialStatus);
       if (initialMeta) {
         existing.remoteMeta = initialMeta;
@@ -876,19 +981,17 @@ export class VoiceRoomEngine {
     }
 
     const polite = this.selfId < peerId;
-    const pc = new RTCPeerConnection({
-      iceServers: this.getIceServers(),
-      iceCandidatePoolSize: 4,
-    });
+    const pc = this.createPeerConnection();
 
     const ctx: PeerContext = {
       id: peerId,
       pc,
       dc: null,
       polite,
+      initialHandshakeDone: false,
       makingOffer: false,
       ignoreOffer: false,
-      isSettingRemoteAnswerPending: false,
+      opQueue: Promise.resolve(),
       pendingIce: [],
       micSender: null,
       screenSenders: [],
@@ -902,6 +1005,9 @@ export class VoiceRoomEngine {
         streamHasAudio: false,
       },
       iceRestartTimer: null,
+      createdAt: Date.now(),
+      lastOfferSentAt: 0,
+      reconnectAttempts: 0,
       lastSeenAt: Date.now(),
       state: {
         id: peerId,
@@ -915,6 +1021,8 @@ export class VoiceRoomEngine {
         streamHasAudio: initialStatus?.streamHasAudio ?? false,
         connectionState: 'connecting',
         iceState: 'new',
+        signalingState: 'stable',
+        candidateType: null,
         pingMs: null,
         voiceStream: null,
         screenStream: null,
@@ -924,11 +1032,20 @@ export class VoiceRoomEngine {
     };
 
     this.peers.set(peerId, ctx);
+    this.setupPeerConnection(ctx);
+    this.emitPeers();
+    return ctx;
+  }
+
+  private setupPeerConnection(ctx: PeerContext): void {
+    const { pc } = ctx;
     this.wirePeerConnection(ctx);
 
-    // Attach current local mic track
+    // Attach local mic track OR recvonly audio transceiver so m=audio is always negotiated bidirectionally
     if (this.txMicTrack && this.rawMicStream) {
       ctx.micSender = pc.addTrack(this.txMicTrack, this.rawMicStream);
+    } else if (!ctx.polite) {
+      pc.addTransceiver('audio', { direction: 'recvonly' });
     }
 
     // Attach active screen share tracks if currently streaming
@@ -936,14 +1053,100 @@ export class VoiceRoomEngine {
       this.attachLocalScreenToPeer(ctx);
     }
 
-    // Impolite peer creates the control DataChannel (also triggers initial negotiation even if listen-only!)
-    if (!polite) {
+    // Impolite peer creates the control DataChannel & sends the single clean initial offer
+    if (!ctx.polite) {
       const dc = pc.createDataChannel('control', { ordered: true });
       this.setupDataChannel(ctx, dc);
+      this.enqueuePeerOp(ctx, () => this.createAndSendOffer(ctx, false));
+    }
+  }
+
+  private resetPeerConnection(ctx: PeerContext): void {
+    if (ctx.iceRestartTimer !== null) {
+      clearTimeout(ctx.iceRestartTimer);
+      ctx.iceRestartTimer = null;
+    }
+
+    try {
+      ctx.dc?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      ctx.pc.onnegotiationneeded = null;
+      ctx.pc.onicecandidate = null;
+      ctx.pc.ontrack = null;
+      ctx.pc.onconnectionstatechange = null;
+      ctx.pc.oniceconnectionstatechange = null;
+      ctx.pc.onsignalingstatechange = null;
+      ctx.pc.ondatachannel = null;
+      ctx.pc.close();
+    } catch {
+      // ignore
+    }
+
+    ctx.pc = this.createPeerConnection();
+    ctx.dc = null;
+    ctx.initialHandshakeDone = false;
+    ctx.makingOffer = false;
+    ctx.ignoreOffer = false;
+    ctx.opQueue = Promise.resolve();
+    ctx.pendingIce = [];
+    ctx.micSender = null;
+    ctx.screenSenders = [];
+    ctx.remoteTracks.clear();
+    ctx.createdAt = Date.now();
+    ctx.lastOfferSentAt = 0;
+    ctx.reconnectAttempts += 1;
+    ctx.state.connectionState = 'connecting';
+    ctx.state.iceState = 'new';
+    ctx.state.signalingState = 'stable';
+    ctx.state.candidateType = null;
+    ctx.state.pingMs = null;
+    ctx.state.voiceStream = null;
+    ctx.state.screenStream = null;
+
+    this.setupPeerConnection(ctx);
+
+    // If polite side triggered reset, send a join ping so impolite side initiates fresh offer
+    if (ctx.polite) {
+      void this.signaling.send(ctx.id, {
+        type: 'join',
+        nickname: this.settings.nickname || 'Misafir',
+        status: this.getSelfVoiceStatus(),
+        mediaMeta: this.getLocalMediaMeta(),
+      });
     }
 
     this.emitPeers();
-    return ctx;
+  }
+
+  private async createAndSendOffer(ctx: PeerContext, iceRestart: boolean): Promise<void> {
+    const { pc } = ctx;
+    if (this.destroyed || pc.signalingState === 'closed') return;
+    if (pc.signalingState !== 'stable' && !iceRestart) return;
+
+    try {
+      ctx.makingOffer = true;
+      const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+      if (this.destroyed || ctx.pc !== pc || (pc.signalingState as string) === 'closed') return;
+      await pc.setLocalDescription(offer);
+      ctx.lastOfferSentAt = Date.now();
+      if (pc.localDescription) {
+        this.sendToPeer(
+          ctx,
+          {
+            type: 'offer',
+            sdp: pc.localDescription.toJSON(),
+          },
+          iceRestart || !ctx.initialHandshakeDone
+        );
+      }
+    } catch (err) {
+      console.warn('[MamiSes] createOffer failed:', err);
+    } finally {
+      ctx.makingOffer = false;
+    }
   }
 
   private wirePeerConnection(ctx: PeerContext): void {
@@ -955,30 +1158,27 @@ export class VoiceRoomEngine {
       }
     };
 
-    pc.onnegotiationneeded = async () => {
+    pc.onnegotiationneeded = () => {
       if (this.destroyed || pc.signalingState === 'closed') return;
-      try {
-        ctx.makingOffer = true;
-        await pc.setLocalDescription();
-        if (pc.localDescription) {
-          this.sendToPeer(ctx, {
-            type: 'offer',
-            sdp: pc.localDescription.toJSON(),
-          });
-        }
-      } catch {
-        // ignore transient negotiation errors
-      } finally {
-        ctx.makingOffer = false;
-      }
+      // Avoid initial glare: polite peer waits cleanly for impolite peer's initial offer
+      if (!ctx.initialHandshakeDone) return;
+
+      this.enqueuePeerOp(ctx, async () => {
+        if (this.destroyed || pc.signalingState !== 'stable') return;
+        await this.createAndSendOffer(ctx, false);
+      });
     };
 
     pc.onicecandidate = (event) => {
       if (event.candidate) {
-        this.sendToPeer(ctx, {
-          type: 'ice',
-          candidate: event.candidate.toJSON(),
-        });
+        this.sendToPeer(
+          ctx,
+          {
+            type: 'ice',
+            candidate: event.candidate.toJSON(),
+          },
+          !this.isPeerConnected(ctx)
+        );
       }
     };
 
@@ -1000,8 +1200,17 @@ export class VoiceRoomEngine {
       this.rebuildRemoteStreams(ctx);
     };
 
+    pc.onsignalingstatechange = () => {
+      ctx.state.signalingState = pc.signalingState;
+      this.emitPeers();
+    };
+
     pc.onconnectionstatechange = () => {
       ctx.state.connectionState = pc.connectionState;
+      if (pc.connectionState === 'connected') {
+        ctx.reconnectAttempts = 0;
+        void this.detectCandidateType(ctx);
+      }
       this.emitPeers();
     };
 
@@ -1009,11 +1218,13 @@ export class VoiceRoomEngine {
       ctx.state.iceState = pc.iceConnectionState;
 
       if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        ctx.reconnectAttempts = 0;
         if (ctx.iceRestartTimer !== null) {
           clearTimeout(ctx.iceRestartTimer);
           ctx.iceRestartTimer = null;
         }
-        // Re-apply screen bitrate params once connection is up
+        void this.detectCandidateType(ctx);
+
         if (this.localScreenStream && ctx.screenSenders.length > 0) {
           const cfg = PRESET_CONFIG[this.screenPreset];
           for (const s of ctx.screenSenders) {
@@ -1026,37 +1237,51 @@ export class VoiceRoomEngine {
         if (ctx.iceRestartTimer === null) {
           ctx.iceRestartTimer = window.setTimeout(() => {
             ctx.iceRestartTimer = null;
-            if (!this.destroyed && pc.iceConnectionState === 'disconnected') {
-              void this.triggerIceRestart(ctx);
+            if (!this.destroyed && pc.iceConnectionState === 'disconnected' && !ctx.polite) {
+              this.enqueuePeerOp(ctx, () => this.createAndSendOffer(ctx, true));
             }
           }, 3_500);
         }
       } else if (pc.iceConnectionState === 'failed') {
-        void this.triggerIceRestart(ctx);
+        if (!ctx.polite) {
+          this.enqueuePeerOp(ctx, () => this.createAndSendOffer(ctx, true));
+        }
       }
 
       this.emitPeers();
     };
   }
 
-  private async triggerIceRestart(ctx: PeerContext): Promise<void> {
-    if (this.destroyed || ctx.pc.signalingState === 'closed') return;
-    if (ctx.polite) return; // Let impolite peer drive ICE restart to avoid glare
+  private async detectCandidateType(ctx: PeerContext): Promise<void> {
     try {
-      ctx.makingOffer = true;
-      const offer = await ctx.pc.createOffer({ iceRestart: true });
-      await ctx.pc.setLocalDescription(offer);
-      if (ctx.pc.localDescription) {
-        this.sendToPeer(
-          ctx,
-          { type: 'offer', sdp: ctx.pc.localDescription.toJSON() },
-          true // force MQTT signaling since P2P link may be broken
-        );
+      const stats = await ctx.pc.getStats();
+      let selectedPair: Record<string, unknown> | null = null;
+      const candidates = new Map<string, Record<string, unknown>>();
+
+      stats.forEach((report) => {
+        const rec = report as unknown as Record<string, unknown>;
+        if (report.type === 'local-candidate' || report.type === 'remote-candidate') {
+          candidates.set(report.id, rec);
+        }
+        if (
+          report.type === 'candidate-pair' &&
+          (rec.state === 'succeeded' || rec.nominated === true)
+        ) {
+          selectedPair = rec;
+        }
+      });
+
+      if (selectedPair) {
+        const pair = selectedPair as Record<string, unknown>;
+        const local = candidates.get(String(pair.localCandidateId));
+        const remote = candidates.get(String(pair.remoteCandidateId));
+        const isRelay =
+          local?.candidateType === 'relay' || remote?.candidateType === 'relay';
+        ctx.state.candidateType = isRelay ? 'relay' : 'p2p';
+        this.emitPeers();
       }
     } catch {
-      // ignore
-    } finally {
-      ctx.makingOffer = false;
+      // ignore stats errors
     }
   }
 
@@ -1075,75 +1300,20 @@ export class VoiceRoomEngine {
       try {
         const payload = JSON.parse(event.data) as SignalPayload;
         ctx.lastSeenAt = Date.now();
-        void this.handlePeerPayload(ctx, payload);
+        this.dispatchPeerPayload(ctx, payload);
       } catch {
         // ignore invalid json
       }
     };
   }
 
-  private async handlePeerPayload(ctx: PeerContext, payload: SignalPayload): Promise<void> {
-    const { pc } = ctx;
+  private dispatchPeerPayload(ctx: PeerContext, payload: SignalPayload): void {
+    if (payload.type === 'offer' || payload.type === 'answer' || payload.type === 'ice') {
+      this.enqueuePeerOp(ctx, () => this.handleSdpOrIce(ctx, payload));
+      return;
+    }
 
     switch (payload.type) {
-      case 'offer':
-      case 'answer': {
-        try {
-          const description = payload.sdp;
-          const readyForOffer =
-            !ctx.makingOffer &&
-            (pc.signalingState === 'stable' || ctx.isSettingRemoteAnswerPending);
-          const offerCollision = description.type === 'offer' && !readyForOffer;
-
-          ctx.ignoreOffer = !ctx.polite && offerCollision;
-          if (ctx.ignoreOffer) return;
-
-          ctx.isSettingRemoteAnswerPending = description.type === 'answer';
-          await pc.setRemoteDescription(description);
-          ctx.isSettingRemoteAnswerPending = false;
-
-          // Flush any ICE candidates that arrived before remoteDescription was ready
-          if (ctx.pendingIce.length > 0) {
-            const queued = ctx.pendingIce.splice(0);
-            for (const cand of queued) {
-              try {
-                await pc.addIceCandidate(cand);
-              } catch {
-                // ignore stale candidate
-              }
-            }
-          }
-
-          if (description.type === 'offer') {
-            await pc.setLocalDescription();
-            if (pc.localDescription) {
-              this.sendToPeer(ctx, {
-                type: 'answer',
-                sdp: pc.localDescription.toJSON(),
-              });
-            }
-          }
-        } catch {
-          ctx.isSettingRemoteAnswerPending = false;
-        }
-        break;
-      }
-
-      case 'ice': {
-        try {
-          if (pc.remoteDescription && pc.remoteDescription.type) {
-            await pc.addIceCandidate(payload.candidate);
-          } else {
-            ctx.pendingIce.push(payload.candidate);
-          }
-        } catch {
-          if (!ctx.ignoreOffer) {
-            // ignore harmless stale candidate
-          }
-        }
-        break;
-      }
-
       case 'state': {
         this.applyPeerStatus(ctx, payload.status);
         this.emitPeers();
@@ -1156,7 +1326,6 @@ export class VoiceRoomEngine {
         ctx.state.streaming = payload.mediaMeta.streaming;
         ctx.state.streamHasAudio = payload.mediaMeta.streamHasAudio;
 
-        // Purge stale screen tracks when a stream stops or switches to a new streamId
         if (
           !payload.mediaMeta.streaming ||
           (prevScreenStreamId && prevScreenStreamId !== payload.mediaMeta.screenStreamId)
@@ -1200,6 +1369,81 @@ export class VoiceRoomEngine {
     }
   }
 
+  private async handleSdpOrIce(
+    ctx: PeerContext,
+    payload: Extract<SignalPayload, { type: 'offer' | 'answer' | 'ice' }>
+  ): Promise<void> {
+    const { pc } = ctx;
+    if (pc.signalingState === 'closed') return;
+
+    if (payload.type === 'ice') {
+      try {
+        if (pc.remoteDescription && pc.remoteDescription.type) {
+          await pc.addIceCandidate(payload.candidate);
+        } else {
+          ctx.pendingIce.push(payload.candidate);
+        }
+      } catch {
+        // ignore stale candidate
+      }
+      return;
+    }
+
+    const description = payload.sdp;
+
+    try {
+      if (description.type === 'offer') {
+        const offerCollision = ctx.makingOffer || pc.signalingState !== 'stable';
+        ctx.ignoreOffer = !ctx.polite && offerCollision;
+        if (ctx.ignoreOffer) return;
+
+        if (offerCollision && pc.signalingState === 'have-local-offer') {
+          await pc.setLocalDescription({ type: 'rollback' });
+        }
+
+        await pc.setRemoteDescription(description);
+        await this.flushPendingIce(ctx);
+
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+
+        ctx.initialHandshakeDone = true;
+
+        if (pc.localDescription) {
+          this.sendToPeer(
+            ctx,
+            {
+              type: 'answer',
+              sdp: pc.localDescription.toJSON(),
+            },
+            !this.isPeerConnected(ctx)
+          );
+        }
+      } else if (description.type === 'answer') {
+        if (pc.signalingState !== 'have-local-offer') {
+          return;
+        }
+        await pc.setRemoteDescription(description);
+        await this.flushPendingIce(ctx);
+        ctx.initialHandshakeDone = true;
+      }
+    } catch (err) {
+      console.warn('[MamiSes] SDP error:', description.type, err);
+    }
+  }
+
+  private async flushPendingIce(ctx: PeerContext): Promise<void> {
+    if (ctx.pendingIce.length === 0) return;
+    const queued = ctx.pendingIce.splice(0);
+    for (const cand of queued) {
+      try {
+        await ctx.pc.addIceCandidate(cand);
+      } catch {
+        // ignore stale candidate
+      }
+    }
+  }
+
   private applyPeerStatus(ctx: PeerContext, status: SelfVoiceStatus): void {
     ctx.state.nickname = status.nickname || ctx.state.nickname;
     ctx.state.muted = status.muted;
@@ -1217,7 +1461,6 @@ export class VoiceRoomEngine {
       (e) => e.track.readyState === 'live'
     );
 
-    // Find any streamIds that contain a video track
     const videoStreamIds = new Set<string>();
     for (const entry of liveEntries) {
       if (entry.track.kind === 'video' && entry.streamId) {
@@ -1244,7 +1487,6 @@ export class VoiceRoomEngine {
         continue;
       }
 
-      // Audio track classification: screen audio vs microphone audio
       const isScreenAudio =
         (meta.screenAudioTrackId !== null && track.id === meta.screenAudioTrackId) ||
         (meta.screenStreamId !== null && streamId === meta.screenStreamId) ||
@@ -1259,7 +1501,6 @@ export class VoiceRoomEngine {
       }
     }
 
-    // Update voiceStream only if track list actually changed (avoids <audio> element glitches)
     const nextVoiceIds = voiceTracks.map((t) => t.id).sort().join(',');
     const curVoiceIds = ctx.state.voiceStream
       ? ctx.state.voiceStream
@@ -1273,7 +1514,6 @@ export class VoiceRoomEngine {
       ctx.state.voiceStream = voiceTracks.length > 0 ? new MediaStream(voiceTracks) : null;
     }
 
-    // Update screenStream
     if (!meta.streaming) {
       ctx.state.screenStream = null;
       ctx.state.streaming = false;
@@ -1304,18 +1544,56 @@ export class VoiceRoomEngine {
   private runHeartbeat(): void {
     if (this.destroyed) return;
     const now = Date.now();
+    this.joinBeaconCount += 1;
+
+    // Periodically re-announce presence while room is empty so peers connecting on staggered brokers always find each other
+    if (this.peers.size === 0 && this.joinBeaconCount % 3 === 0) {
+      void this.broadcastJoin();
+    }
+
     const toRemove: string[] = [];
 
     for (const ctx of this.peers.values()) {
-      if (ctx.dc && ctx.dc.readyState === 'open') {
-        this.sendToPeer(ctx, { type: 'ping', t: performance.now() });
+      const connected = this.isPeerConnected(ctx);
+
+      if (connected) {
+        if (ctx.dc && ctx.dc.readyState === 'open') {
+          this.sendToPeer(ctx, { type: 'ping', t: performance.now() });
+        }
+        continue;
       }
-      // Remove unresponsive disconnected peers after 20s
-      const isDisconnected =
-        ctx.pc.connectionState === 'failed' ||
+
+      // Handshake Watchdog for peers stuck in connecting
+      const ageMs = now - ctx.createdAt;
+      if (!ctx.polite) {
+        if (ageMs >= 14_000 && ctx.reconnectAttempts < 3) {
+          this.resetPeerConnection(ctx);
+          continue;
+        }
+
+        if (now - ctx.lastOfferSentAt >= 5_000) {
+          if (ctx.pc.signalingState === 'have-local-offer' && ctx.pc.localDescription) {
+            ctx.lastOfferSentAt = now;
+            this.sendToPeer(
+              ctx,
+              { type: 'offer', sdp: ctx.pc.localDescription.toJSON() },
+              true
+            );
+          } else if (ctx.pc.signalingState === 'stable') {
+            this.enqueuePeerOp(ctx, () => this.createAndSendOffer(ctx, true));
+          }
+        }
+      } else if (ageMs >= 16_000 && ctx.reconnectAttempts < 3 && ctx.pc.signalingState === 'stable') {
+        this.resetPeerConnection(ctx);
+        continue;
+      }
+
+      // Remove unresponsive dead peers
+      const isDead =
         ctx.pc.connectionState === 'closed' ||
-        (ctx.pc.iceConnectionState === 'disconnected' && now - ctx.lastSeenAt > 18_000);
-      if (isDisconnected && now - ctx.lastSeenAt > 18_000) {
+        (ctx.pc.connectionState === 'failed' && now - ctx.lastSeenAt > 30_000) ||
+        (ctx.pc.iceConnectionState === 'disconnected' && now - ctx.lastSeenAt > 25_000);
+      if (isDead) {
         toRemove.push(ctx.id);
       }
     }

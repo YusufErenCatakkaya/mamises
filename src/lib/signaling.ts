@@ -218,12 +218,21 @@ export class SignalingHub {
     }
 
     // Publish via all currently connected MQTT brokers
+    // Use QoS 1 for critical handshake messages (join/hello/offer/answer) so brokers don't drop large SDPs
+    const qos: 0 | 1 =
+      payload.type === 'offer' ||
+      payload.type === 'answer' ||
+      payload.type === 'join' ||
+      payload.type === 'hello'
+        ? 1
+        : 0;
+
     let sentOverMqtt = false;
     if (this.topic) {
       for (const [url, client] of this.clients.entries()) {
         if (this.statuses.get(url)?.connected && client.connected) {
           try {
-            client.publish(this.topic, encoded, { qos: 0, retain: false });
+            client.publish(this.topic, encoded, { qos, retain: false });
             sentOverMqtt = true;
           } catch {
             // ignore

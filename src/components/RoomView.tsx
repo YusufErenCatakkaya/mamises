@@ -690,21 +690,43 @@ export function RoomView({
                         <span className="truncate text-sm font-semibold text-zinc-100">
                           {peer.nickname}
                         </span>
-                        <span
-                          className={`shrink-0 font-mono text-[11px] ${
-                            !isConnected
-                              ? 'text-amber-400'
-                              : peer.pingMs !== null && peer.pingMs > 150
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span
+                            className={`font-mono text-[11px] ${
+                              !isConnected
                                 ? 'text-amber-400'
-                                : 'text-emerald-400'
-                          }`}
-                        >
-                          {!isConnected
-                            ? 'Bağlanıyor...'
-                            : peer.pingMs !== null
-                              ? `${peer.pingMs} ms`
-                              : 'Bağlı'}
-                        </span>
+                                : peer.pingMs !== null && peer.pingMs > 150
+                                  ? 'text-amber-400'
+                                  : 'text-emerald-400'
+                            }`}
+                            title={`Bağlantı: ${peer.connectionState} | ICE: ${peer.iceState} | Sinyal: ${peer.signalingState}`}
+                          >
+                            {!isConnected
+                              ? peer.iceState === 'checking'
+                                ? 'Ağ aranıyor...'
+                                : peer.iceState === 'failed' || peer.connectionState === 'failed'
+                                  ? 'Yeniden deneniyor...'
+                                  : 'Bağlanıyor...'
+                              : peer.pingMs !== null
+                                ? `${peer.candidateType === 'relay' ? 'TURN · ' : ''}${peer.pingMs} ms`
+                                : peer.candidateType === 'relay'
+                                  ? 'Bağlı (TURN)'
+                                  : 'Bağlı'}
+                          </span>
+                          {!isConnected && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.currentTarget.blur();
+                                engineRef.current?.reconnectPeer(peer.id);
+                              }}
+                              className="rounded p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200 cursor-pointer"
+                              title="Bağlantıyı yeniden başlat"
+                            >
+                              <RefreshCw className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
                       </div>
 
                       <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">

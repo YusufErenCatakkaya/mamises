@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import type { UserSettings } from '../types';
+import { DEFAULT_ICE_SERVERS } from '../lib/webrtc';
 import { KeybindButton } from './KeybindButton';
 
 interface SettingsModalProps {
@@ -32,6 +33,8 @@ export function SettingsModal({
   const [inputs, setInputs] = useState<MediaDeviceInfo[]>([]);
   const [outputs, setOutputs] = useState<MediaDeviceInfo[]>([]);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [iceTestStatus, setIceTestStatus] = useState<string | null>(null);
+  const [iceTesting, setIceTesting] = useState(false);
 
   // Built-in mic loopback test
   const [testingMic, setTestingMic] = useState(false);
@@ -145,6 +148,59 @@ export function SettingsModal({
       setTestingMic(true);
     } catch {
       setTestError('Mikrofon testine başlanamadı. Tarayıcı iznini kontrol edin.');
+    }
+  };
+
+  const runIceTest = async () => {
+    setIceTesting(true);
+    setIceTestStatus('STUN ve TURN sunucuları test ediliyor...');
+    try {
+      const iceServers: RTCIceServer[] = [];
+      if (settings.turnUrl.trim()) {
+        iceServers.push({
+          urls: settings.turnUrl
+            .split(',')
+            .map((u) => u.trim())
+            .filter(Boolean),
+          username: settings.turnUsername.trim() || undefined,
+          credential: settings.turnCredential.trim() || undefined,
+        });
+      }
+      iceServers.push(...DEFAULT_ICE_SERVERS);
+
+      const pc = new RTCPeerConnection({ iceServers });
+      pc.createDataChannel('test');
+      const types = new Set<string>();
+
+      const done = new Promise<void>((resolve) => {
+        const timer = window.setTimeout(resolve, 4500);
+        pc.onicecandidate = (e) => {
+          if (!e.candidate) {
+            clearTimeout(timer);
+            resolve();
+            return;
+          }
+          const m = e.candidate.candidate.match(/\btyp\s+(\w+)/);
+          if (m?.[1]) types.add(m[1]);
+        };
+      });
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await done;
+      pc.close();
+
+      const hasStun = types.has('srflx');
+      const hasTurn = types.has('relay');
+      setIceTestStatus(
+        `STUN (P2P): ${hasStun ? 'Aktif' : 'Bulunamadı'} | TURN (Relay): ${
+          hasTurn ? 'Aktif' : 'Yanıt yok'
+        } [${Array.from(types).join(', ') || 'yok'}]`
+      );
+    } catch {
+      setIceTestStatus('Ağ testi çalıştırılamadı.');
+    } finally {
+      setIceTesting(false);
     }
   };
 
@@ -437,9 +493,24 @@ export function SettingsModal({
             {showAdvanced && (
               <div className="space-y-3 border-t border-zinc-800 px-4 py-3">
                 <p className="text-xs text-zinc-500">
-                  Çoğu ağda gerekmez (STUN otomatik çalışır). Sadece çok kısıtlı üniversite/şirket
-                  ağlarında bağlantı kurulamazsa kendi TURN bilgilerinizi girebilirsiniz.
+                  Varsayılan olarak ücretsiz STUN + TURN sunucuları dahildir. Çok kısıtlı ağlarda
+                  kendi Metered / Coturn bilgilerinizi de girebilirsiniz.
                 </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={iceTesting}
+                    onClick={() => void runIceTest()}
+                    className="rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-semibold text-zinc-200 hover:bg-zinc-700 disabled:opacity-50 cursor-pointer"
+                  >
+                    {iceTesting ? 'Test ediliyor...' : 'STUN / TURN Bağlantı Testi'}
+                  </button>
+                  {iceTestStatus && (
+                    <span className="font-mono text-[11px] text-emerald-300">
+                      {iceTestStatus}
+                    </span>
+                  )}
+                </div>
                 <input
                   type="text"
                   placeholder="turn:ornek.turnsunucu.com:3478"
